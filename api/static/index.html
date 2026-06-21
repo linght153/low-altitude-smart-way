@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>低空智途 — 无人机配送路径优化系统</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5f5f5; }
+        .header { background: linear-gradient(135deg, #1a73e8, #0d47a1); color: white; padding: 20px 40px; }
+        .header h1 { font-size: 24px; margin-bottom: 5px; }
+        .header p { opacity: 0.9; font-size: 14px; }
+        .container { max-width: 1200px; margin: 20px auto; padding: 0 20px; }
+        .card { background: white; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); padding: 24px; margin-bottom: 20px; }
+        .card h2 { font-size: 18px; margin-bottom: 16px; color: #333; }
+        .form-row { display: flex; gap: 16px; margin-bottom: 16px; flex-wrap: wrap; }
+        .form-group { flex: 1; min-width: 200px; }
+        .form-group label { display: block; font-size: 13px; color: #666; margin-bottom: 4px; }
+        .form-group select, .form-group input { width: 100%; padding: 8px 12px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; }
+        .btn { padding: 10px 24px; border: none; border-radius: 4px; font-size: 14px; cursor: pointer; transition: all 0.2s; }
+        .btn-primary { background: #1a73e8; color: white; }
+        .btn-primary:hover { background: #1557b0; }
+        .btn-primary:disabled { background: #ccc; cursor: not-allowed; }
+        .result { display: none; }
+        .result.show { display: block; }
+        .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+        .stat { background: #f8f9fa; border-radius: 6px; padding: 12px; text-align: center; }
+        .stat .value { font-size: 24px; font-weight: 700; color: #1a73e8; }
+        .stat .label { font-size: 12px; color: #666; margin-top: 4px; }
+        .map-container { width: 100%; border-radius: 8px; overflow: hidden; border: 1px solid #ddd; }
+        .map-container img { width: 100%; display: block; }
+        .loading { text-align: center; padding: 40px; color: #666; }
+        .routes-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        .routes-table th, .routes-table td { padding: 8px 12px; border-bottom: 1px solid #eee; text-align: left; }
+        .routes-table th { background: #f8f9fa; font-weight: 600; }
+        .tag { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+        .tag-success { background: #e8f5e9; color: #2e7d32; }
+        .tag-info { background: #e3f2fd; color: #1565c0; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>🛩️ 低空智途</h1>
+        <p>城市低空生鲜无人机配送路径优化系统 · D²MDVRPTW-C</p>
+    </div>
+
+    <div class="container">
+        <div class="card">
+            <h2>📋 参数配置</h2>
+            <div class="form-row">
+                <div class="form-group">
+                    <label>选择算例</label>
+                    <select id="instance">
+                        <option value="instance_50">50 客户（10.6km²）</option>
+                        <option value="instance_100">100 客户（79.6km²）</option>
+                        <option value="instance_200" selected>200 客户（79.6km²）</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>求解时间限制（秒）</label>
+                    <input type="number" id="timeLimit" value="60" min="5" max="300">
+                </div>
+                <div class="form-group">
+                    <label>启用 GNN 排序学习</label>
+                    <select id="useGnn">
+                        <option value="true">是（推荐，提升 32%+）</option>
+                        <option value="false">否（纯 CP+GLS）</option>
+                    </select>
+                </div>
+                <div class="form-group" style="display:flex; align-items:flex-end;">
+                    <button class="btn btn-primary" id="solveBtn" onclick="solve()">🚀 开始求解</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="card result" id="resultCard">
+            <h2>📊 求解结果</h2>
+            <div class="stats" id="stats"></div>
+            <div class="map-container" id="mapContainer">
+                <div class="loading" id="loading">正在求解中，请稍候...</div>
+            </div>
+        </div>
+
+        <div class="card result" id="routesCard">
+            <h2>🗺️ 路径详情</h2>
+            <table class="routes-table" id="routesTable">
+                <thead>
+                    <tr>
+                        <th>无人机</th>
+                        <th>所属站</th>
+                        <th>配送客户</th>
+                        <th>距离(km)</th>
+                        <th>载荷(kg)</th>
+                    </tr>
+                </thead>
+                <tbody id="routesBody"></tbody>
+            </table>
+        </div>
+    </div>
+
+    <script>
+        async function solve() {
+            const btn = document.getElementById('solveBtn');
+            const resultCard = document.getElementById('resultCard');
+            const routesCard = document.getElementById('routesCard');
+            const loading = document.getElementById('loading');
+            const mapContainer = document.getElementById('mapContainer');
+
+            btn.disabled = true;
+            btn.textContent = '⏳ 求解中...';
+            resultCard.classList.add('show');
+            routesCard.classList.add('show');
+            loading.style.display = 'block';
+            mapContainer.querySelector('img')?.remove();
+
+            const req = {
+                instance: document.getElementById('instance').value,
+                time_limit: parseInt(document.getElementById('timeLimit').value),
+                use_gnn: document.getElementById('useGnn').value === 'true',
+            };
+
+            try {
+                // 求解
+                const solveRes = await fetch('/solve', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(req),
+                });
+                const solveData = await solveRes.json();
+
+                if (solveRes.ok) {
+                    // 显示统计
+                    document.getElementById('stats').innerHTML = `
+                        <div class="stat"><div class="value">${solveData.total_distance.toFixed(1)}</div><div class="label">总距离 (km)</div></div>
+                        <div class="stat"><div class="value">${solveData.num_drones_used}</div><div class="label">使用无人机</div></div>
+                        <div class="stat"><div class="value">${solveData.coverage}/${solveData.total_customers}</div><div class="label">覆盖率</div></div>
+                        <div class="stat"><div class="value">${solveData.solve_time.toFixed(1)}s</div><div class="label">求解时间</div></div>
+                        <div class="stat"><div class="value">${req.use_gnn ? 'GNN' : 'CP+GLS'}</div><div class="label">求解模式</div></div>
+                    `;
+
+                    // 显示路径表格
+                    const tbody = document.getElementById('routesBody');
+                    tbody.innerHTML = '';
+                    solveData.routes.forEach(r => {
+                        if (r.customers.length > 0) {
+                            const tr = document.createElement('tr');
+                            tr.innerHTML = `
+                                <td><span class="tag tag-info">${r.drone_id}</span></td>
+                                <td>${r.depot_id}</td>
+                                <td>${r.customers.length} 个客户</td>
+                                <td>${r.distance_km.toFixed(2)}</td>
+                                <td>${r.load_kg.toFixed(1)}</td>
+                            `;
+                            tbody.appendChild(tr);
+                        }
+                    });
+                }
+
+                // 生成可视化
+                loading.textContent = '正在生成可视化...';
+                const vizRes = await fetch('/visualize', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(req),
+                });
+                const vizData = await vizRes.json();
+
+                loading.style.display = 'none';
+                if (vizData.image) {
+                    const img = document.createElement('img');
+                    img.src = 'data:image/png;base64,' + vizData.image;
+                    img.alt = '配送路径可视化';
+                    mapContainer.appendChild(img);
+                }
+
+            } catch (err) {
+                loading.textContent = '求解失败: ' + err.message;
+            }
+
+            btn.disabled = false;
+            btn.textContent = '🚀 开始求解';
+        }
+    </script>
+</body>
+</html>

@@ -34,3 +34,16 @@ checkpoints/
 # Data (keep sample, ignore large datasets)
 data/raw/
 data/large/
+
+# 申报书（不上传）
+申报书_*.md
+计划清单.md
+项目计划书_封面信息.md
+
+# API keys（不上传）
+*.key
+*.env
+.env*
+
+# 初设文档
+初设/

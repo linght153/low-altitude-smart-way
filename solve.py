@@ -1,9 +1,9 @@
 """CLI entry - D2MDVRPTW-C solver.
 
 Usage:
-    python solve.py
-    python solve.py --depots data/sample_depots.csv --customers data/sample_customers.csv --drones data/sample_drones.csv
-    python solve.py --time-limit 30
+    python solve.py solve
+    python solve.py solve --three-stage --gnn-model models/gat_edge.pt
+    python solve.py train-gnn --samples 300 --epochs 60
 """
 
 import argparse
@@ -11,48 +11,13 @@ import sys
 from pathlib import Path
 
 from src.data_loader import load_problem
-from src.solver import solve
+from src.solver import solve, solve_three_stage
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="D2MDVRPTW-C Drone Delivery Path Optimization Solver"
-    )
-    parser.add_argument(
-        "--depots",
-        type=str,
-        default="data/sample_depots.csv",
-        help="Depots CSV path",
-    )
-    parser.add_argument(
-        "--customers",
-        type=str,
-        default="data/sample_customers.csv",
-        help="Customers CSV path",
-    )
-    parser.add_argument(
-        "--drones",
-        type=str,
-        default="data/sample_drones.csv",
-        help="Drones CSV path",
-    )
-    parser.add_argument(
-        "--time-limit",
-        type=int,
-        default=15,
-        help="Solver time limit in seconds (default: 15)",
-    )
-    parser.add_argument(
-        "--distance-method",
-        type=str,
-        default="euclidean",
-        choices=["euclidean", "haversine"],
-        help="Distance method (default: euclidean)",
-    )
-    args = parser.parse_args()
-
+def cmd_solve(args: None) -> None:
+    """Run solver."""
     print("=" * 60)
-    print("  D2MDVRPTW-C Drone Delivery Solver")
+    print("  D2MDVRPTW-C Solver")
     print("=" * 60)
     print()
 
@@ -62,14 +27,31 @@ def main() -> None:
         print(f"Data loading failed: {e}", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Depots:   {problem.num_depots}")
+    print(f"Depots:    {problem.num_depots}")
     print(f"Customers: {problem.num_customers}")
-    print(f"Drones:   {problem.num_drones}")
-    print(f"Time limit: {args.time_limit}s")
+    print(f"Drones:    {problem.num_drones}")
     print()
 
-    print("Solving...")
-    result = solve(problem, time_limit_sec=args.time_limit, distance_method=args.distance_method)
+    if args.three_stage:
+        print("Mode: GNN + CP+GLS")
+        gnn_model = None
+
+        if args.gnn_model:
+            import torch
+            from src.gnn_edge import GATEdgePredictor
+            gnn_model = GATEdgePredictor(in_channels=6)
+            gnn_model.load_state_dict(torch.load(args.gnn_model, weights_only=True))
+            gnn_model.eval()
+            print(f"  GNN model: {args.gnn_model}")
+
+        result = solve_three_stage(
+            problem,
+            gnn_edge_model=gnn_model,
+            time_limit_sec=args.time_limit,
+        )
+    else:
+        print("Mode: CP+GLS only")
+        result = solve(problem, time_limit_sec=args.time_limit)
 
     print()
     print("-" * 60)
@@ -101,6 +83,70 @@ def main() -> None:
         print(f"  Avg payload utilization: {sum(loads) / len(loads) / max_payload * 100:.1f}%")
         print(f"  Avg route distance:     {sum(dists) / len(dists):.2f} km")
         print(f"  Max route distance:     {max(dists):.2f} km")
+
+
+def cmd_train_gnn(args: None) -> None:
+    """Train GNN edge predictor model."""
+    print("=" * 60)
+    print("  Training GNN Edge Predictor (GAT)")
+    print("=" * 60)
+    print()
+
+    from src.gnn_edge import generate_training_data, train_edge_predictor
+
+    save_dir = Path(args.save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    data_path = save_dir / "gnn_edge_data.pt"
+
+    print(f"[1/2] Generating {args.samples} training samples...")
+    if data_path.exists():
+        import torch
+        graphs = torch.load(data_path, weights_only=False)
+        print(f"  Loaded existing data: {len(graphs)} samples")
+    else:
+        graphs = generate_training_data(
+            num_samples=args.samples,
+            save_path=data_path,
+        )
+
+    print()
+    print(f"[2/2] Training GAT (epochs={args.epochs})...")
+    model = train_edge_predictor(
+        graphs,
+        epochs=args.epochs,
+        save_path=save_dir / "gat_edge.pt",
+    )
+
+    print()
+    print(f"Done. Model saved to {save_dir / 'gat_edge.pt'}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="D2MDVRPTW-C Drone Delivery Solver"
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # solve
+    p_solve = subparsers.add_parser("solve", help="Run solver")
+    p_solve.add_argument("--depots", default="data/sample_depots.csv")
+    p_solve.add_argument("--customers", default="data/sample_customers.csv")
+    p_solve.add_argument("--drones", default="data/sample_drones.csv")
+    p_solve.add_argument("--time-limit", type=int, default=15)
+    p_solve.add_argument("--three-stage", action="store_true", help="Use GNN + CP+GLS")
+    p_solve.add_argument("--gnn-model", type=str, help="GNN edge predictor model path")
+    p_solve.set_defaults(func=cmd_solve)
+
+    # train-gnn
+    p_gnn = subparsers.add_parser("train-gnn", help="Train GNN edge predictor")
+    p_gnn.add_argument("--samples", type=int, default=300, help="Training samples")
+    p_gnn.add_argument("--epochs", type=int, default=60, help="Training epochs")
+    p_gnn.add_argument("--save-dir", default="models", help="Save directory")
+    p_gnn.set_defaults(func=cmd_train_gnn)
+
+    args = parser.parse_args()
+    args.func(args)
 
 
 if __name__ == "__main__":

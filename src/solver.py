@@ -21,7 +21,7 @@ from .distance import build_distance_matrix, build_time_matrix
 from .models import ProblemInstance, RouteResult, SolutionResult
 
 # 冷链总时间上限（分钟）
-COLD_CHAIN_MAX_MIN = 30
+COLD_CHAIN_MAX_MIN = 45
 # 每个客户的服务时间（分钟）
 SERVICE_TIME_MIN = 2.0
 # 距离精度：浮点 km → 整数（×1000 保留 1m 精度）
@@ -34,6 +34,7 @@ def solve(
     problem: ProblemInstance,
     time_limit_sec: int = 15,
     distance_method: str = "euclidean",
+    modified_dist: np.ndarray = None,
 ) -> SolutionResult:
     """求解 D²MDVRPTW-C 问题。
 
@@ -41,6 +42,7 @@ def solve(
         problem: 问题实例
         time_limit_sec: 求解时间限制（秒）
         distance_method: 距离计算方法 ("euclidean" 或 "haversine")
+        modified_dist: GNN 修正后的距离矩阵（可选）
 
     Returns:
         求解结果
@@ -55,6 +57,11 @@ def solve(
     dist_matrix_km = build_distance_matrix(
         problem.depots, problem.customers, method=distance_method
     )
+
+    # 如果有 GNN 修正的距离矩阵，使用修正后的
+    if modified_dist is not None:
+        dist_matrix_km = modified_dist
+
     dist_matrix_int = (dist_matrix_km * DISTANCE_SCALE).astype(int)
 
     # ── 构建时间矩阵（分钟）──
@@ -79,6 +86,17 @@ def solve(
         num_depots + num_customers, num_vehicles, starts, ends
     )
     routing = pywrapcp.RoutingModel(manager)
+
+    # ── 允许部分客户不可服务（需求超载时）──
+    # 为每个客户添加 disjunction，penalty 表示跳过该客户的代价
+    total_demand = sum(c.demand_kg for c in problem.customers)
+    total_capacity = problem.num_drones * problem.drones[0].max_payload_kg
+    if total_demand > total_capacity:
+        # 需求超载，允许跳过客户
+        penalty = 1000  # 跳过惩罚（大数，尽量不跳过）
+        for cust_idx in range(problem.num_customers):
+            node_index = cust_idx + num_depots
+            routing.AddDisjunction([manager.NodeToIndex(node_index)], penalty)
 
     # ── 距离回调 ──
     def distance_callback(from_index: int, to_index: int) -> int:
@@ -182,6 +200,68 @@ def solve(
         solve_time_sec=round(t_end - t_start, 2),
         status="INFEASIBLE",
     )
+
+
+def solve_three_stage(
+    problem: ProblemInstance,
+    gnn_edge_model: Any = None,
+    time_limit_sec: int = 15,
+    distance_method: str = "euclidean",
+) -> SolutionResult:
+    """三段式混合求解：GNN 边权重预测 → 距离修正 → CP+GLS 精求解。
+
+    Stage 1: GNN 边权重预测 — 学习每条边的质量分数
+    Stage 2: 距离矩阵修正 — 用 GNN 预测修正距离
+    Stage 3: CP+GLS 精求解 — 用修正后的距离求解
+
+    Args:
+        problem: 问题实例
+        gnn_edge_model: 训练好的 GNN 边权重预测模型（None 则跳过）
+        time_limit_sec: 求解时间限制（秒）
+        distance_method: 距离计算方法
+
+    Returns:
+        求解结果
+    """
+    t_start = time.time()
+
+    # ── Stage 1 & 2: GNN 边权重预测 + 距离修正 ──
+    modified_dist = None
+    if gnn_edge_model is not None:
+        from .gnn_edge import predict_edge_weights
+        modified_dist = predict_edge_weights(gnn_edge_model, problem)
+
+    # ── Stage 3: CP+GLS 精求解 ──
+    result = solve(
+        problem,
+        time_limit_sec=time_limit_sec,
+        distance_method=distance_method,
+        modified_dist=modified_dist,
+    )
+
+    t_end = time.time()
+    result.solve_time_sec = round(t_end - t_start, 2)
+    return result
+
+
+def _get_cluster_routes(
+    problem: ProblemInstance, depot_id: str
+) -> list[list[Customer]]:
+    """获取分配到指定站点的客户列表。"""
+    # 简化：将所有客户按最近站点分配
+    depot = next(d for d in problem.depots if d.depot_id == depot_id)
+    assigned = []
+    for c in problem.customers:
+        min_dist = float("inf")
+        nearest_depot = None
+        for d in problem.depots:
+            dist = ((c.lng - d.lng) * 94) ** 2 + ((c.lat - d.lat) * 111) ** 2
+            if dist < min_dist:
+                min_dist = dist
+                nearest_depot = d.depot_id
+        if nearest_depot == depot_id:
+            assigned.append(c)
+    return [assigned] if assigned else []
 
 
 def _extract_solution(
